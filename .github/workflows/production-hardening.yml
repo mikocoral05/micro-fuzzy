@@ -1,0 +1,126 @@
+name: Production security hardening
+on:
+  push:
+    branches: ['security/production-hardening']
+    paths: ['.github/workflows/production-hardening.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: production-security-hardening
+  cancel-in-progress: false
+jobs:
+  validate:
+    if: github.ref == 'refs/heads/security/production-hardening'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      HUSKY: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Resolve security updates
+        run: |
+          npm update --save --package-lock-only --ignore-scripts
+          npm audit fix --package-lock-only --ignore-scripts || true
+          npm audit --json > "$RUNNER_TEMP/before-audit.json" || true
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          const p=JSON.parse(fs.readFileSync('package.json','utf8'));
+          const a=JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP+'/before-audit.json','utf8'));
+          const version=s=>String(s).match(/^\^?~?(\d+)\.(\d+)\.(\d+)/)?.slice(1).map(Number);
+          const newer=(a,b)=>a&&b&&(a[0]>b[0]||(a[0]===b[0]&&(a[1]>b[1]||(a[1]===b[1]&&a[2]>b[2]))));
+          for(const [name,v] of Object.entries(a.vulnerabilities||{})){
+            const f=v.fixAvailable;
+            if(!v.isDirect||typeof f!=='object'||f.name!==name) continue;
+            for(const group of ['dependencies','devDependencies']){
+              if(p[group]?.[name]&&newer(version(f.version),version(p[group][name]))){
+                p[group][name]='^'+f.version;
+                console.log('Targeted security upgrade:',name,f.version);
+              }
+            }
+          }
+          if(p.devDependencies?.vitest&&p.devDependencies?.['@vitest/coverage-v8']){
+            p.devDependencies['@vitest/coverage-v8']=p.devDependencies.vitest;
+          }
+          fs.writeFileSync('package.json',JSON.stringify(p,null,2)+'\n');
+          JS
+          npm install --package-lock-only --ignore-scripts
+          npm audit fix --package-lock-only --ignore-scripts || true
+          npm ci
+      - name: Validate library and package contents
+        env:
+          CI: 'true'
+          HUSKY: '0'
+        run: |
+          npm run typecheck --if-present
+          npm run type-check --if-present
+          npm test
+          npm run build --if-present
+          npm pack --dry-run --ignore-scripts
+      - name: Audit complete dependency tree
+        run: npm audit --json > "$RUNNER_TEMP/audit.json" || true
+      - name: Bump source version only after zero-vulnerability audit
+        run: |
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          import {execFileSync} from 'node:child_process';
+          const a=JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP+'/audit.json','utf8'));
+          if(a.error||a.metadata?.vulnerabilities?.total!==0){console.log('Version bump withheld: unresolved audit');process.exit(0)}
+          const p=JSON.parse(fs.readFileSync('package.json','utf8'));
+          if(!/^\d+\.\d+\.\d+$/.test(p.version))process.exit(0);
+          const parts=p.version.split('.').map(Number);
+          let published;
+          try { published=execFileSync('npm',['view',p.name,'version'],{encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim(); } catch { console.log('Registry version unavailable; version bump requires review');process.exit(0); }
+          if(/^\d+\.\d+\.\d+$/.test(published)){
+            const r=published.split('.').map(Number);
+            if(r[0]>parts[0]||(r[0]===parts[0]&&(r[1]>parts[1]||(r[1]===parts[1]&&r[2]>parts[2])))){ console.log('Published version ahead of source; version bump requires review');process.exit(0); }
+          }
+          execFileSync('npm',['version','patch','--no-git-tag-version','--ignore-scripts'],{stdio:'inherit'});
+          JS
+      - name: Prepare validated dependency patch
+        run: |
+          git add -u -- . 
+          git diff --cached --binary -- ':(glob)**/package.json' package-lock.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc > "$RUNNER_TEMP/dependency.patch"
+          if [ ! -s "$RUNNER_TEMP/audit.json" ]; then echo 'Audit unavailable' >&2; exit 1; fi
+          node -e "const r=require(process.env.RUNNER_TEMP+'/audit.json');if(r.error||!r.metadata?.vulnerabilities)throw Error('Audit unavailable');console.log(r.metadata.vulnerabilities)"
+      - name: Save validation results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-review
+          path: |
+            ${{ runner.temp }}/dependency.patch
+            ${{ runner.temp }}/audit.json
+          retention-days: 7
+  apply:
+    needs: validate
+    if: github.ref == 'refs/heads/security/production-hardening'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: security/production-hardening
+      - name: Ensure source branch has not changed
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/download-artifact@v4
+        with:
+          name: security-review
+          path: review
+      - name: Commit validated dependency changes
+        run: |
+          if [ -s review/dependency.patch ]; then
+            git apply --index review/dependency.patch
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -m 'fix: update audited library dependencies'
+            git push origin HEAD:refs/heads/security/production-hardening
+          fi
+      - name: Fail on outstanding vulnerabilities
+        run: node -e "const a=require('./review/audit.json');console.log(a.metadata.vulnerabilities);if(a.error||a.metadata.vulnerabilities.total!==0)process.exitCode=1"
